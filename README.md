@@ -1,6 +1,6 @@
 # fastbook
 
-A low-latency market-data pipeline in C++23 that turns exchange feeds into full-depth limit order books,
+A low-latency market-data pipeline in C++23 that turns exchange feeds into limit order books,
 one per instrument, the way a trading firm's feed handler does. It is the firm's side of the market
 only: the exchange already does the matching and publishes the result on its feed, so there is no
 matching engine here.
