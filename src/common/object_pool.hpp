@@ -1,9 +1,9 @@
 #pragma once
 
+#include "logger.hpp"
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <iostream>
 #include <memory>
 #include <new>
 #include <span>
@@ -83,8 +83,7 @@ public:
 
       return true;
     } catch (const std::bad_alloc &ba) {
-      std::cerr << "[DEBUG]: ObjectPool::add_chunk exception: " << ba.what()
-                << std::endl;
+      LOG_ERROR("ObjectPool::add_chunk exception: {}", ba.what());
       return false;
     }
   }
