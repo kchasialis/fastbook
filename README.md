@@ -66,13 +66,13 @@ messages). Both ends are `rdtscp` reads.
 | 260K msgs/s | 3.0 µs | 9.7 µs | 801 µs |
 | 1.08M msgs/s | 3.3 µs | 14.2 µs | 4.7 ms |
 
-- **Setup:** `mold_replay` sends the capture as MoldUDP64 multicast at a fixed rate, on the same machine,
-  so the NIC is not involved. Both runs had no sequence gaps and no dropped orders.
+- **Setup:** the capture is replayed as MoldUDP64 multicast at a fixed rate, on the same machine, so
+  the NIC is not involved. Both runs had no sequence gaps and no dropped orders.
 - **Machine:** Hetzner AX41 (bare metal), AMD Ryzen 5 3600 at a fixed 3.6 GHz, SMT off. Linux 7.0,
   gcc 15.2, `-O3 -mavx2`.
 - **Threads:** the feed thread on core 3 and two book builders on cores 4 and 5, all in one L3 group and
   `SCHED_FIFO`. The replay runs on core 1. Cores 1–5 are isolated (`isolcpus`, `nohz_full`,
-  `rcu_nocbs`, all IRQs on core 0). The setup scripts are in [tools/benchbox](tools/benchbox).
+  `rcu_nocbs`, all IRQs on core 0).
 - **The p50 is a few µs** because a datagram carries about 44 messages and is stamped once, so each
   message also waits for the ones ahead of it.
 - **The tail is queueing:** when a builder falls behind and its ring fills up, the feed thread waits,
@@ -104,9 +104,6 @@ build/release/bin/fastbook -e nasdaq -c config/benchbox.conf -f 12302019.NASDAQ_
 build/release/bin/fastbook -e nasdaq -c config/benchbox.conf -g 239.1.1.1 -p 5000 -P 6000
 ```
 
-`mold_replay` ([tools/mold_replay.cpp](tools/mold_replay.cpp)) replays a capture as MoldUDP64 at a
-fixed rate and answers retransmission requests.
-
 ## Layout
 
 | Directory | What |
@@ -116,5 +113,5 @@ fixed rate and answers retransmission requests.
 | [src/orderbook](src/orderbook) | order book and the two-tier price levels |
 | [src/bookbuilder](src/bookbuilder), [src/pipeline](src/pipeline) | builder threads and the feed handler that wires them |
 | [src/common](src/common) | SPSC ring, pools, hash tables, logger, profiling |
-| [bench](bench), [tools/benchbox](tools/benchbox) | benchmarks and the scripts that run them on the benchmark machine |
+| [bench](bench) | benchmarks |
 | [tests](tests) | GoogleTest unit tests |

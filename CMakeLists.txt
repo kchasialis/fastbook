@@ -42,7 +42,9 @@ set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest googlebenchmark)
 
 add_subdirectory(src)
-add_subdirectory(tools)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tools/CMakeLists.txt)
+    add_subdirectory(tools)
+endif()
 
 option(BUILD_TESTS "Build tests" ON)
 option(BUILD_BENCH "Build benchmarks" ON)
