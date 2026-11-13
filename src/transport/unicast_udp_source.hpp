@@ -64,6 +64,10 @@ public:
     [[nodiscard]] std::span<const std::byte> bytes() const noexcept {
       return bytes_;
     }
+
+    [[nodiscard]] std::optional<int64_t> timestamp() const noexcept {
+      return std::nullopt;
+    }
   };
 
   std::expected<Buffer, TransportStatus> next() noexcept {

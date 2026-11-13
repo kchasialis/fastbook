@@ -31,7 +31,12 @@ public:
 
   public:
     explicit Buffer(std::span<const std::byte> bytes) : bytes_(bytes) {}
-    std::span<const std::byte> bytes() const noexcept { return bytes_; }
+    [[nodiscard]] std::span<const std::byte> bytes() const noexcept {
+      return bytes_;
+    }
+    [[nodiscard]] std::optional<int64_t> timestamp() const noexcept {
+      return std::nullopt;
+    }
   };
 
   FileSource() : start_(nullptr), length_(0) {}

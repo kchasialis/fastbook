@@ -5,7 +5,9 @@
 #include "framer.hpp"
 #include "logger.hpp"
 #include "parser.hpp"
+#include "profiling.hpp"
 #include "recovery.hpp"
+#include "sync_ts.hpp"
 #include "threading.hpp"
 #include "transport.hpp"
 #include "types.hpp"
@@ -30,8 +32,13 @@ private:
   std::atomic<bool> finished_;
   uint64_t queue_full_{0};
   uint64_t malformed_{0};
+  uint64_t no_stamp_{0};
+  uint64_t stamp_ahead_{0};
   uint64_t rx_tsc_{0};
+  uint64_t record_from_{0};
   bufpool::BufferPool &bp_ref_;
+  profiling::Histogram card_to_feed_;
+  SeqLock<sync_ts::SyncParams> &sync_;
 
   static constexpr uint32_t MAX_RECOVERIES = 3;
 
@@ -83,11 +90,35 @@ private:
     stop();
   }
 
+  uint64_t get_tstamp(std::optional<int64_t> ts) noexcept {
+    const uint64_t now = __rdtsc();
+    if (!ts.has_value()) {
+      if (now >= record_from_) {
+        ++no_stamp_;
+      }
+      return now;
+    }
+
+    const sync_ts::SyncParams params = sync_.read();
+    const auto tsc = static_cast<uint64_t>(
+        params.tsc0 + static_cast<int64_t>(
+                          params.a * static_cast<double>(*ts - params.ts0)));
+    if (now < record_from_) {
+      return tsc;
+    }
+    if (tsc > now) [[unlikely]] {
+      ++stamp_ahead_;
+    } else {
+      card_to_feed_.record(now - tsc);
+    }
+    return tsc;
+  }
+
 public:
   VenueFeed(Src &src, R &recoverer, std::array<Queue, N_SHARDS> &queues,
-            bufpool::BufferPool &bp_ref)
+            bufpool::BufferPool &bp_ref, SeqLock<sync_ts::SyncParams> &sync)
       : src_(src), recoverer_(recoverer), stop_requested_(false),
-        finished_(false), bp_ref_(bp_ref) {
+        finished_(false), bp_ref_(bp_ref), sync_(sync) {
     static_assert(MessageSink<VenueFeed>);
     static_assert(EventSink<VenueFeed>);
 
@@ -106,7 +137,9 @@ public:
       return;
     }
 
-    queue_full_++;
+    if (stamped.rx_tsc >= record_from_) {
+      queue_full_++;
+    }
     while (!producer.push(stamped)) {
       if (stop_requested_.load(std::memory_order_relaxed)) {
         return;
@@ -152,7 +185,7 @@ public:
         }
         continue;
       }
-      rx_tsc_ = __rdtsc();
+      rx_tsc_ = get_tstamp(buf->timestamp());
       auto ret = framer_.feed(buf->bytes(), *this);
       if (!ret.has_value()) [[unlikely]] {
         on_framer_error(buf->bytes(), ret.error());
@@ -171,6 +204,8 @@ public:
     stop_requested_.store(true, std::memory_order_relaxed);
   }
 
+  void set_record_from(uint64_t tsc) noexcept { record_from_ = tsc; }
+
   [[nodiscard]] bool finished() const noexcept {
     return finished_.load(std::memory_order_relaxed);
   }
@@ -180,4 +215,14 @@ public:
   }
 
   [[nodiscard]] uint64_t malformed_count() const noexcept { return malformed_; }
+
+  [[nodiscard]] uint64_t no_stamp_count() const noexcept { return no_stamp_; }
+
+  [[nodiscard]] uint64_t stamp_ahead_count() const noexcept {
+    return stamp_ahead_;
+  }
+
+  [[nodiscard]] const profiling::Histogram &card_to_feed() const noexcept {
+    return card_to_feed_;
+  }
 };

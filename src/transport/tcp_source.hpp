@@ -80,6 +80,11 @@ public:
       const io_uring_data_t *data = entry_.get();
       return {data->buf, data->sz};
     }
+
+    // TODO(kostas): Add functionality here too.
+    [[nodiscard]] std::optional<int64_t> timestamp() const noexcept {
+      return std::nullopt;
+    }
   };
 
 private:

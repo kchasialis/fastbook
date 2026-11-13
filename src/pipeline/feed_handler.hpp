@@ -5,6 +5,7 @@
 #include "event_queue.hpp"
 #include "logger.hpp"
 #include "profiling.hpp"
+#include "sync_ts.hpp"
 #include "thread_config.hpp"
 #include "threading.hpp"
 #include "timing.hpp"
@@ -21,6 +22,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <x86intrin.h>
 
 namespace fs = std::filesystem;
 
@@ -99,9 +101,10 @@ private:
     for (size_t i = 0; i < book_builders_.size(); i++) {
       const BookBuilder::Stats &st = book_builders_[i]->stats();
       total += st.msgs;
-      LOG_INFO("builder {}: msgs={} books={} dropped_adds={} unknown_oids={}",
+      LOG_INFO("builder {}: msgs={} books={} dropped_adds={} unknown_oids={} "
+               "stamp_ahead={}",
                i, st.msgs, book_builders_[i]->book_count(), st.dropped_adds,
-               st.unknown_oids);
+               st.unknown_oids, st.stamp_ahead);
     }
 
     profiling::Histogram tick_to_book;
@@ -109,6 +112,12 @@ private:
       tick_to_book.merge(bb_builder->tick_to_book());
     }
     tick_to_book.report("tick_to_book_ns", profiling::ns_per_tick());
+
+    profiling::Histogram card_to_feed;
+    card_to_feed.merge(feed_.card_to_feed());
+    card_to_feed.report("card_to_feed_ns", profiling::ns_per_tick());
+    LOG_INFO("{} datagrams without a card stamp, {} stamps ahead of the feed",
+             feed_.no_stamp_count(), feed_.stamp_ahead_count());
 
     const uint64_t rate = ms > 0 ? total * 1000 / ms : 0;
     LOG_INFO("{} msgs in {} ms ({} msgs/s), feed stalled on a full queue {} "
@@ -120,13 +129,15 @@ private:
 public:
   template <typename... Args>
     requires std::default_initializable<R>
-  FeedHandler(const fs::path &thread_cfg_fpath, Args &&...args)
-      : FeedHandler(thread_cfg_fpath, R{}, std::forward<Args>(args)...) {}
+  FeedHandler(const fs::path &thread_cfg_fpath,
+              SeqLock<sync_ts::SyncParams> &sync, Args &&...args)
+      : FeedHandler(thread_cfg_fpath, R{}, sync, std::forward<Args>(args)...) {}
 
   template <typename... Args>
-  FeedHandler(const fs::path &thread_cfg_fpath, R recoverer, Args &&...args)
+  FeedHandler(const fs::path &thread_cfg_fpath, R recoverer,
+              SeqLock<sync_ts::SyncParams> &sync, Args &&...args)
       : src_(std::forward<Args>(args)...), recoverer_(std::move(recoverer)),
-        feed_(src_, recoverer_, queues_, bp_),
+        feed_(src_, recoverer_, queues_, bp_, sync),
         thread_cfg_fpath_(thread_cfg_fpath), gate_(N_SHARDS + 1),
         started_(false), start_ok_(false), stopped_(false) {}
 
@@ -160,7 +171,7 @@ public:
 
   [[nodiscard]] bool feed_finished() const noexcept { return feed_.finished(); }
 
-  [[nodiscard]] bool start() {
+  [[nodiscard]] bool start(std::chrono::seconds warmup = {}) {
     if (started_) {
       LOG_WARN("FeedHandler::start() is called twice, this is a no-op");
       return start_ok_;
@@ -168,10 +179,17 @@ public:
 
     started_ = true;
 
+    const uint64_t record_from =
+        __rdtsc() +
+        static_cast<uint64_t>(
+            std::chrono::duration<double, std::nano>(warmup).count() /
+            profiling::ns_per_tick());
+    feed_.set_record_from(record_from);
+
     book_builders_.reserve(N_SHARDS);
     for (size_t i = 0; i < N_SHARDS; i++) {
-      book_builders_.emplace_back(
-          std::make_unique<BookBuilder>(queues_[i].consumer(), bp_));
+      book_builders_.emplace_back(std::make_unique<BookBuilder>(
+          queues_[i].consumer(), bp_, record_from));
     }
 
     start_ok_ = init_and_pin_threads();

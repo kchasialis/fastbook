@@ -19,6 +19,7 @@ public:
     uint64_t msgs{0};
     uint64_t dropped_adds{0};
     uint64_t unknown_oids{0};
+    uint64_t stamp_ahead{0};
   };
 
 private:
@@ -27,6 +28,7 @@ private:
   Consumer consumer_;
   std::atomic<bool> stop_;
   Stats stats_;
+  uint64_t record_from_;
   profiling::Histogram tick_to_book_;
   LinearProbingTable<instrument_t, Book *> instrument_map_;
   bufpool::BufferPool &bp_ref_;
@@ -100,7 +102,15 @@ private:
   void handle_event(const MboEvent &mbo) noexcept {
     apply_event(mbo);
     unsigned aux;
-    tick_to_book_.record(__rdtscp(&aux) - mbo.rx_tsc);
+    const uint64_t now = __rdtscp(&aux);
+    if (mbo.rx_tsc < record_from_) {
+      return;
+    }
+    if (mbo.rx_tsc > now) [[unlikely]] {
+      stats_.stamp_ahead++;
+      return;
+    }
+    tick_to_book_.record(now - mbo.rx_tsc);
   }
 
   void apply_event(const MboEvent &mbo) noexcept {
@@ -127,9 +137,10 @@ private:
   }
 
 public:
-  BookBuilder(Consumer consumer, bufpool::BufferPool &bp_ref)
-      : consumer_(consumer), stop_(false), instrument_map_(1 << 13),
-        bp_ref_(bp_ref) {
+  BookBuilder(Consumer consumer, bufpool::BufferPool &bp_ref,
+              uint64_t record_from = 0)
+      : consumer_(consumer), stop_(false), record_from_(record_from),
+        instrument_map_(1 << 13), bp_ref_(bp_ref) {
     owned_books_.reserve(8192);
   }
 

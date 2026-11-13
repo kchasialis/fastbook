@@ -1,3 +1,6 @@
+#ifdef FASTBOOK_AF_XDP
+#include "af_xdp_source.hpp"
+#endif
 #include "feed_handler.hpp"
 #include "file_source.hpp"
 #include "itch_parser.hpp"
@@ -6,6 +9,8 @@
 #include "mcast_udp_source.hpp"
 #include "mold_udp64_framer.hpp"
 #include "retransmit_recoverer.hpp"
+#include "seqlock.hpp"
+#include "sync_ts.hpp"
 #include "types.hpp"
 
 #include <charconv>
@@ -28,10 +33,14 @@ struct Args {
   fs::path config_fpath;
   std::optional<Exchange> exchange;
   const char *exchange_name{nullptr};
-  // Exactly one source: a capture file to replay, or a multicast group.
+  // Exactly one source: a capture file to replay, or a UDP feed (a multicast
+  // group, or a local ip for unicast).
   const char *file{nullptr};
   const char *mcast_group{nullptr};
   const char *iface{"0.0.0.0"};
+  const char *hwts_iface{nullptr};
+  const char *xdp_iface{nullptr};
+  std::chrono::seconds warmup{0};
   uint16_t port{0};
   const char *rerequest_ip{"127.0.0.1"};
   uint16_t rerequest_port{0};
@@ -43,19 +52,26 @@ std::string usage(const char *prog) {
   ss << "Usage:\n"
      << "  " << prog << " -e <exchange> -c <thread-config> -f <capture-file>\n"
      << "  " << prog
-     << " -e <exchange> -c <thread-config> -g <mcast-group> -p <port> "
-        "-P <rerequest-port> [-i <iface-ip>] [-R <rerequest-ip>]\n"
+     << " -e <exchange> -c <thread-config> -g <group-or-local-ip> -p <port> "
+        "-P <rerequest-port> [-i <iface-ip>] [-R <rerequest-ip>] [-t <nic> | -x "
+        "<nic>] [-w <seconds>]\n"
      << "\n"
      << "  -e, --exchange  nasdaq | cme | cboe | nyse | eurex\n"
      << "  -c, --config    thread config (feed and builder cores)\n"
      << "  -f, --file      replay a capture file\n"
-     << "  -g, --group     multicast group to join\n"
-     << "  -p, --port      multicast port\n"
+     << "  -g, --group     multicast group to join, or a local ip (e.g. "
+        "0.0.0.0) for a unicast feed\n"
+     << "  -p, --port      feed port\n"
      << "  -i, --iface     local interface ip for the group (default "
         "0.0.0.0)\n"
      << "  -R, --rerequest-ip    MoldUDP64 re-request server ip (default "
         "127.0.0.1)\n"
      << "  -P, --rerequest-port  MoldUDP64 re-request server port\n"
+     << "  -t, --hw-timestamps   stamp datagrams with this NIC's clock (e.g. "
+        "enp0s31f6, needs root)\n"
+     << "  -x, --xdp       receive the feed with AF_XDP on this NIC, queue 0 "
+        "(needs root)\n"
+     << "  -w, --warmup    seconds before latency is recorded (default 0)\n"
      << "  -h, --help      print this message\n";
 
   return ss.str();
@@ -77,11 +93,14 @@ bool parse_args(int argc, char *argv[], Args &args) {
       {"iface", required_argument, nullptr, 'i'},
       {"rerequest-ip", required_argument, nullptr, 'R'},
       {"rerequest-port", required_argument, nullptr, 'P'},
+      {"hw-timestamps", required_argument, nullptr, 't'},
+      {"xdp", required_argument, nullptr, 'x'},
+      {"warmup", required_argument, nullptr, 'w'},
       {"help", no_argument, nullptr, 'h'},
       {nullptr, 0, nullptr, 0}};
 
   int opt;
-  while ((opt = getopt_long(argc, argv, ":e:c:f:g:p:i:R:P:h", long_opts,
+  while ((opt = getopt_long(argc, argv, ":e:c:f:g:p:i:R:P:t:x:w:h", long_opts,
                             nullptr)) != -1) {
     switch (opt) {
     case 'e':
@@ -119,6 +138,23 @@ bool parse_args(int argc, char *argv[], Args &args) {
         return false;
       }
       break;
+    case 't':
+      args.hwts_iface = optarg;
+      break;
+    case 'x':
+      args.xdp_iface = optarg;
+      break;
+    case 'w': {
+      std::string_view sv(optarg);
+      uint32_t secs = 0;
+      auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), secs);
+      if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
+        LOG_ERROR("Invalid warmup '{}'", optarg);
+        return false;
+      }
+      args.warmup = std::chrono::seconds{secs};
+      break;
+    }
     case 'h':
       return false;
     case ':':
@@ -156,6 +192,25 @@ bool parse_args(int argc, char *argv[], Args &args) {
     return false;
   }
 
+  if (!live && (args.hwts_iface != nullptr || args.xdp_iface != nullptr)) {
+    LOG_ERROR("--hw-timestamps and --xdp need a UDP feed (--group and --port)");
+    return false;
+  }
+
+  if (args.hwts_iface != nullptr && args.xdp_iface != nullptr) {
+    LOG_ERROR("--hw-timestamps does not work with --xdp: AF_XDP gets no card "
+              "stamp on this path");
+    return false;
+  }
+
+#ifndef FASTBOOK_AF_XDP
+  if (args.xdp_iface != nullptr) {
+    LOG_ERROR("--xdp: this build has no AF_XDP (needs libbpf, libxdp, clang "
+              "and bpftool)");
+    return false;
+  }
+#endif
+
   return true;
 }
 
@@ -164,7 +219,14 @@ using ItchFile =
     FeedHandler<FileSource, LengthPrefixFramer<true, 4096>, ITCHParser>;
 using NasdaqMoldUDP = FeedHandler<McastUDPSource, MoldUDP64Framer, ITCHParser,
                                   MoldRetransmitRecoverer>;
+#ifdef FASTBOOK_AF_XDP
+using NasdaqMoldXDP = FeedHandler<AfXDPSource, MoldUDP64Framer, ITCHParser,
+                                  MoldRetransmitRecoverer>;
+using Pipeline =
+    std::variant<std::monostate, ItchFile, NasdaqMoldUDP, NasdaqMoldXDP>;
+#else
 using Pipeline = std::variant<std::monostate, ItchFile, NasdaqMoldUDP>;
+#endif
 
 using namespace std::chrono_literals;
 inline constexpr std::chrono::microseconds REREQUEST_REPLY_TIMEOUT = 100ms;
@@ -176,8 +238,9 @@ template <class... Ts> struct overloaded : Ts... {
   using Ts::operator()...;
 };
 
-template <class FH> int run_until_done(FH &fh, const sigset_t &sigs) {
-  if (!fh.start()) {
+template <class FH>
+int run_until_done(FH &fh, const sigset_t &sigs, std::chrono::seconds warmup) {
+  if (!fh.start(warmup)) {
     return 1;
   }
 
@@ -214,24 +277,42 @@ int main(int argc, char *argv[]) {
   pthread_sigmask(SIG_BLOCK, &sigs, nullptr);
 
   std::jthread log_thread(logger::logger_thread);
+  SeqLock<sync_ts::SyncParams> sync;
+  std::optional<sync_ts::ClockSync> clock;
 
   auto pipeline = std::make_unique<Pipeline>();
 
   try {
     switch (*args.exchange) {
-    case Exchange::NASDAQ:
+    case Exchange::NASDAQ: {
       if (args.file != nullptr) {
-        pipeline->emplace<ItchFile>(args.config_fpath, args.file);
-      } else {
-        pipeline->emplace<NasdaqMoldUDP>(
-            args.config_fpath,
-            MoldRetransmitRecoverer(args.rerequest_ip, args.rerequest_port,
-                                    REREQUEST_REPLY_TIMEOUT, MAX_RECOVERY_TIME,
-                                    MAX_REREQUEST_ATTEMPTS,
-                                    MAX_MESSAGES_PER_REREQUEST),
-            args.iface, args.mcast_group, args.port);
+        pipeline->emplace<ItchFile>(args.config_fpath, sync, args.file);
+        break;
       }
+
+      auto recoverer = [&args] {
+        return MoldRetransmitRecoverer(
+            args.rerequest_ip, args.rerequest_port, REREQUEST_REPLY_TIMEOUT,
+            MAX_RECOVERY_TIME, MAX_REREQUEST_ATTEMPTS,
+            MAX_MESSAGES_PER_REREQUEST);
+      };
+
+#ifdef FASTBOOK_AF_XDP
+      if (args.xdp_iface != nullptr) {
+        pipeline->emplace<NasdaqMoldXDP>(args.config_fpath, recoverer(), sync,
+                                         args.xdp_iface, 0, args.port);
+        break;
+      }
+#endif
+
+      if (args.hwts_iface != nullptr) {
+        clock.emplace("/dev/ptp0", sync);
+      }
+      pipeline->emplace<NasdaqMoldUDP>(args.config_fpath, recoverer(), sync,
+                                       args.iface, args.mcast_group, args.port,
+                                       args.hwts_iface);
       break;
+    }
     case Exchange::CME:
     case Exchange::CBOE:
     case Exchange::NYSE:
@@ -246,6 +327,8 @@ int main(int argc, char *argv[]) {
 
   return std::visit(
       overloaded{[](std::monostate) { return 1; },
-                 [&sigs](auto &fh) { return run_until_done(fh, sigs); }},
+                 [&sigs, &args](auto &fh) {
+                   return run_until_done(fh, sigs, args.warmup);
+                 }},
       *pipeline);
 }

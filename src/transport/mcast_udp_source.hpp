@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstring>
 #include <format>
-#include <iostream>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <optional>
 #include <source_location>
@@ -14,6 +14,11 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include <utility>
+
+#include <linux/errqueue.h>
+#include <linux/net_tstamp.h>
+#include <linux/sockios.h>
+#include <sys/ioctl.h>
 
 #include "logger.hpp"
 #include "object_pool.hpp"
@@ -31,6 +36,8 @@ private:
   struct Datagram {
     std::byte buf[MSG_BUF_SZ];
     size_t sz;
+    std::byte ctrl[256];
+    std::optional<int64_t> ts;
 
     struct Reset {
       static void operator()(Datagram &d) noexcept { d.sz = 0; }
@@ -63,8 +70,12 @@ public:
       return *this;
     }
 
-    std::span<const std::byte> bytes() const noexcept {
+    [[nodiscard]] std::span<const std::byte> bytes() const noexcept {
       return {dgram_->buf, dgram_->sz};
+    }
+
+    [[nodiscard]] std::optional<int64_t> timestamp() const noexcept {
+      return dgram_->ts;
     }
   };
 
@@ -89,6 +100,9 @@ private:
       iovecs_[k].iov_len = MSG_BUF_SZ;
       msgs_[k].msg_hdr.msg_iov = &iovecs_[k];
       msgs_[k].msg_hdr.msg_iovlen = 1;
+      msgs_[k].msg_hdr.msg_control = d->ctrl;
+      msgs_[k].msg_hdr.msg_controllen = sizeof(d->ctrl);
+
       ++k;
     }
 
@@ -107,6 +121,23 @@ private:
   Buffer serve_() noexcept {
     Datagram *d = batch_[next_msg_];
     d->sz = msgs_[next_msg_].msg_len;
+
+    auto msg = &msgs_[next_msg_].msg_hdr;
+    struct cmsghdr *c = CMSG_FIRSTHDR(msg);
+    d->ts = std::nullopt;
+    while (c != nullptr) {
+      if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SO_TIMESTAMPING) {
+        scm_timestamping tss;
+        std::memcpy(&tss, CMSG_DATA(c), sizeof(tss));
+        const timespec &hw = tss.ts[2];
+        if (hw.tv_sec != 0 || hw.tv_nsec != 0) {
+          d->ts = hw.tv_sec * 1000000000LL + hw.tv_nsec;
+        }
+        break;
+      }
+      c = CMSG_NXTHDR(msg, c);
+    }
+
     ++next_msg_;
     return Buffer{&pool_, d};
   }
@@ -114,7 +145,8 @@ private:
 public:
   static constexpr uint32_t POOL_SIZE = 4 * VLEN;
 
-  McastUDPSource(const char *ip, const char *mcast_ip, uint16_t port)
+  McastUDPSource(const char *ip, const char *mcast_ip, uint16_t port,
+                 const char *hwts_iface = nullptr)
       : sockfd_(socket(AF_INET, SOCK_DGRAM, 0)), msgs_received_(0),
         next_msg_(0), pool_(POOL_SIZE) {
 
@@ -130,13 +162,33 @@ public:
     uint32_t optval = 1;
     check(
         setsockopt(*sockfd_, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval)),
-        "setsockopt()");
+        "setsockopt(SO_REUSEADDR)");
     check(
         setsockopt(*sockfd_, SOL_SOCKET, SO_REUSEPORT, &optval, sizeof(optval)),
-        "setsockopt()");
+        "setsockopt(SO_REUSEPORT)");
     check(
         setsockopt(*sockfd_, SOL_SOCKET, SO_RXQ_OVFL, &optval, sizeof(optval)),
-        "setsockopt()");
+        "setsockopt(SO_RXQ_OVFL)");
+
+    if (hwts_iface != nullptr) {
+      hwtstamp_config cfg{.flags = 0,
+                          .tx_type = HWTSTAMP_TX_OFF,
+                          .rx_filter = HWTSTAMP_FILTER_ALL};
+      ifreq ifr{};
+      std::strncpy(ifr.ifr_name, hwts_iface, IFNAMSIZ - 1);
+      ifr.ifr_data = reinterpret_cast<char *>(&cfg);
+      check(ioctl(*sockfd_, SIOCSHWTSTAMP, &ifr), "ioctl(SIOCSHWTSTAMP)");
+      if (cfg.rx_filter != HWTSTAMP_FILTER_ALL) {
+        LOG_WARN("{} stamps only some packets (rx_filter {})", hwts_iface,
+                 cfg.rx_filter);
+      }
+
+      int tstamp_flags =
+          SOF_TIMESTAMPING_RX_HARDWARE | SOF_TIMESTAMPING_RAW_HARDWARE;
+      check(setsockopt(*sockfd_, SOL_SOCKET, SO_TIMESTAMPING, &tstamp_flags,
+                       sizeof(tstamp_flags)),
+            "setsockopt(SO_TIMESTAMPING)");
+    }
 
     optval = 16 * MB;
     check(setsockopt(*sockfd_, SOL_SOCKET, SO_RCVBUF, &optval, sizeof(optval)),
@@ -152,12 +204,16 @@ public:
     ip_mreq mreq{};
     if (inet_pton(AF_INET, mcast_ip, &mreq.imr_multiaddr) != 1) {
       throw std::runtime_error(std::format(
-          "Wrong multicast ip: {} passed as an argument", mcast_ip));
+          "Wrong group or local ip: {} passed as an argument", mcast_ip));
     }
 
     addr.sin_addr = mreq.imr_multiaddr;
     check(bind(*sockfd_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)),
           "bind()");
+
+    if (!IN_MULTICAST(ntohl(mreq.imr_multiaddr.s_addr))) {
+      return;
+    }
 
     if (inet_pton(AF_INET, ip, &mreq.imr_interface) != 1) {
       throw std::runtime_error(

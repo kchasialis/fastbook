@@ -83,7 +83,7 @@ public:
       return *this;
     }
 
-    std::span<const std::byte> bytes() const noexcept {
+    [[nodiscard]] std::span<const std::byte> bytes() const noexcept {
       auto *data =
           static_cast<std::byte *>(xsk_umem__get_data(base_addr, desc.addr));
       auto *ip = reinterpret_cast<iphdr *>(data + sizeof(ethhdr));
@@ -100,6 +100,10 @@ public:
 
       auto sz = static_cast<size_t>(udp_len - uhdr_sz);
       return {payload, sz};
+    }
+
+    [[nodiscard]] std::optional<int64_t> timestamp() const noexcept {
+      return std::nullopt;
     }
 
     ~Buffer() {
