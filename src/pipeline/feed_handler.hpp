@@ -32,7 +32,7 @@ private:
   bufpool::BufferPool bp_;
   Src src_;
   R recoverer_;
-  std::array<Queue, N_SHARDS> queues_;
+  std::array<EventQueue, N_SHARDS> queues_;
   VenueFeed<Src, F, P, R> feed_;
   fs::path thread_cfg_fpath_;
   StartGate gate_;
@@ -41,6 +41,7 @@ private:
   bool stopped_;
   timing::MonoClock::time_point go_ts_;
   std::thread feed_thread_;
+  MemoryWorker mem_worker_;
   std::vector<std::unique_ptr<BookBuilder>> book_builders_;
   std::vector<std::thread> bb_threads_;
 
@@ -101,9 +102,10 @@ private:
     for (size_t i = 0; i < book_builders_.size(); i++) {
       const BookBuilder::Stats &st = book_builders_[i]->stats();
       total += st.msgs;
-      LOG_INFO("builder {}: msgs={} books={} dropped_adds={} unknown_oids={} "
-               "stamp_ahead={}",
-               i, st.msgs, book_builders_[i]->book_count(), st.dropped_adds,
+      LOG_INFO("builder {}: msgs={} books={} invalid_books={} dropped_adds={} "
+               "unknown_oids={} stamp_ahead={}",
+               i, st.msgs, book_builders_[i]->book_count(),
+               book_builders_[i]->invalid_books(), st.dropped_adds,
                st.unknown_oids, st.stamp_ahead);
     }
 
@@ -124,6 +126,8 @@ private:
              "times, dropped {} malformed datagrams",
              total, ms, rate, feed_.queue_full_count(),
              feed_.malformed_count());
+
+    LOG_INFO("memory worker: failed_allocs={}", mem_worker_.failed_allocs());
   }
 
 public:
@@ -139,7 +143,8 @@ public:
       : src_(std::forward<Args>(args)...), recoverer_(std::move(recoverer)),
         feed_(src_, recoverer_, queues_, bp_, sync),
         thread_cfg_fpath_(thread_cfg_fpath), gate_(N_SHARDS + 1),
-        started_(false), start_ok_(false), stopped_(false) {}
+        started_(false), start_ok_(false), stopped_(false),
+        mem_worker_(N_SHARDS) {}
 
   ~FeedHandler() { stop_and_wait(); }
 
@@ -189,7 +194,7 @@ public:
     book_builders_.reserve(N_SHARDS);
     for (size_t i = 0; i < N_SHARDS; i++) {
       book_builders_.emplace_back(std::make_unique<BookBuilder>(
-          queues_[i].consumer(), bp_, record_from));
+          queues_[i].consumer(), bp_, mem_worker_.get_queue(i), record_from));
     }
 
     start_ok_ = init_and_pin_threads();

@@ -1,6 +1,8 @@
 #include "bench_utils.hpp"
 #include "linear_probing_table.hpp"
+#include "sys.hpp"
 #include <benchmark/benchmark.h>
+#include <cstddef>
 #include <ctime>
 #include <random>
 #include <unordered_map>
@@ -23,7 +25,9 @@ static const std::vector<uint64_t> POOL = make_pool();
 static int dummy = 0;
 
 static void BM_LinearProbingTable_Find(benchmark::State &state) {
-  LinearProbingTable<uint64_t, int *> map(POOL_SIZE);
+  using Map = LinearProbingTable<uint64_t, int *>;
+  auto mem = make_prefaulted_array<std::byte>(Map::bytes_needed(POOL_SIZE));
+  Map map(mem.get(), POOL_SIZE);
   for (size_t i = 0; i < LIVE_COUNT; i++) {
     map.insert(POOL[i], &dummy);
   }
@@ -52,7 +56,9 @@ static void BM_UnorderedMap_Find(benchmark::State &state) {
 BENCHMARK(BM_UnorderedMap_Find);
 
 static void BM_LinearProbingTable_SteadyState(benchmark::State &state) {
-  LinearProbingTable<uint64_t, int *> map(POOL_SIZE);
+  using Map = LinearProbingTable<uint64_t, int *>;
+  auto mem = make_prefaulted_array<std::byte>(Map::bytes_needed(POOL_SIZE));
+  Map map(mem.get(), POOL_SIZE);
   for (size_t i = 0; i < LIVE_COUNT; i++) {
     map.insert(POOL[i], &dummy);
   }

@@ -3,6 +3,7 @@
 #include "buffer_pool.hpp"
 #include "linear_probing_table.hpp"
 #include "object_pool.hpp"
+#include "sys.hpp"
 #include "types.hpp"
 #include <cassert>
 #include <cstddef>
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <expected>
 #include <memory>
+#include <new>
 
 namespace old {
 
@@ -47,8 +49,11 @@ private:
   uint32_t best_bid_slot_;
   uint32_t best_ask_slot_;
   uint32_t max_orders_;
+  using OrderMap = LinearProbingTable<oid_t, Order *>;
+
   ObjectPool<Order> orders_op_;
-  LinearProbingTable<oid_t, Order *> orders_;
+  PrefaultedArray<std::byte> orders_mem_;
+  OrderMap orders_;
   bufpool::BufferPool &allocator_;
 
   bool grow() noexcept {
@@ -66,9 +71,16 @@ private:
       return false;
     }
 
-    if (!orders_.rehash(max_orders_ + n)) {
+    size_t entries = max_orders_ + n;
+    PrefaultedArray<std::byte> table_mem;
+    try {
+      table_mem =
+          make_prefaulted_array<std::byte>(OrderMap::bytes_needed(entries));
+    } catch (const std::bad_alloc &) {
       return false;
     }
+    orders_.rehash(table_mem.get(), entries);
+    orders_mem_ = std::move(table_mem);
     max_orders_ += n;
 
     return true;
@@ -193,7 +205,10 @@ private:
 
 public:
   OrderBook(bufpool::BufferPool &allocator)
-      : max_orders_(MAX_ORDERS), orders_op_(max_orders_), orders_(max_orders_),
+      : max_orders_(MAX_ORDERS), orders_op_(max_orders_),
+        orders_mem_(make_prefaulted_array<std::byte>(
+            OrderMap::bytes_needed(max_orders_))),
+        orders_(orders_mem_.get(), max_orders_),
         allocator_(allocator) {}
 
   void reset(uint32_t base_price, uint32_t tick_size, uint32_t window_size) {

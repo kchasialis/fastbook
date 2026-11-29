@@ -1,8 +1,24 @@
+// =============================================================================
+// AUTHORSHIP
+//
+// Parts of this file were written by Claude (an AI assistant, through Claude
+// Code), not by the repository owner.
+//
+// The file was created on 2026-03-28 (as tests/test_hashmap.cpp), before the
+// session transcripts start (2026-10-07), so its original author is not known
+// from them. Claude edited it on 2026-10-17 and 2026-10-18 (rewrote the first
+// test and changed parts of the erase tests; the exact split is not
+// recorded), and on 2026-11-29 gave each table zeroed memory for the new
+// LinearProbingTable constructor.
+// =============================================================================
+
 #include <gtest/gtest.h>
 
 #include "linear_probing_table.hpp"
+#include "sys.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
@@ -15,7 +31,9 @@ struct Node {
 };
 
 TEST(LinearProbingTable, InsertFindErase) {
-  LinearProbingTable<uint64_t, Node *> map{16};
+  using Map = LinearProbingTable<uint64_t, Node *>;
+  auto mem = make_prefaulted_array<std::byte>(Map::bytes_needed(16));
+  Map map{mem.get(), 16};
   Node a{1}, b{2};
 
   EXPECT_EQ(map.find(42), nullptr);
@@ -44,7 +62,9 @@ template <class Mode> class LinearProbingEraseTest : public ::testing::Test {
 protected:
   static constexpr uint64_t N_KEYS = 256;
   std::array<Node, N_KEYS> nodes{};
-  BoxMap<Mode::value, 3> map{4};
+  PrefaultedArray<std::byte> mem =
+      make_prefaulted_array<std::byte>(BoxMap<Mode::value, 3>::bytes_needed(4));
+  BoxMap<Mode::value, 3> map{mem.get(), 4};
 
   void insert_all(std::initializer_list<uint64_t> keys) {
     for (uint64_t key : keys) {
@@ -97,7 +117,9 @@ TYPED_TEST(LinearProbingEraseTest, EraseFromFullTable) {
 
 TYPED_TEST(LinearProbingEraseTest, MatchesUnorderedMapUnderRandomOps) {
   constexpr size_t MAX_LIVE = 48;
-  BoxMap<TypeParam::value, 6> big{32};
+  using Big = BoxMap<TypeParam::value, 6>;
+  auto big_mem = make_prefaulted_array<std::byte>(Big::bytes_needed(32));
+  Big big{big_mem.get(), 32};
   std::unordered_map<uint64_t, Node *> ref;
   std::mt19937_64 rng(42);
 

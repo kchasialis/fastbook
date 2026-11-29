@@ -1,11 +1,14 @@
 #pragma once
 
+#include <array>
+#include <cassert>
 #include <cctype>
 #include <cstdint>
 #include <optional>
 #include <string_view>
 
 using instrument_t = uint32_t;
+inline constexpr instrument_t MAX_INSTRUMENTS = 1U << 16;
 using timestamp_t = uint64_t;
 using oid_t = uint64_t;
 
@@ -61,3 +64,36 @@ inline std::optional<Exchange> str_to_exchange(std::string_view ex_sv) {
 
   return std::nullopt;
 }
+
+template <typename T, size_t N> class InplaceVector {
+private:
+  std::array<T, N> data_{};
+  size_t count_{0};
+
+public:
+  [[nodiscard]] size_t size() const noexcept { return count_; }
+
+  [[nodiscard]] T back() const noexcept { return data_[count_ - 1]; }
+
+  void pop_back() noexcept {
+    assert(count_ > 0);
+    --count_;
+  }
+
+  [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
+
+  void push_back(const T &val) noexcept {
+    assert(count_ < N);
+    data_[count_++] = val;
+  }
+
+  T operator[](size_t i) const noexcept {
+    assert(i < N);
+    return data_[i];
+  }
+
+  void swap_remove(size_t i) {
+    std::swap(data_[i], data_[count_ - 1]);
+    count_--;
+  }
+};

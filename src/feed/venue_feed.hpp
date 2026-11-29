@@ -25,7 +25,7 @@
 template <Transport Src, Framer F, Parser P, Recoverer<F> R> class VenueFeed {
 private:
   Src &src_;
-  std::vector<Producer> producers_;
+  std::vector<EventProducer> producers_;
   F framer_;
   R &recoverer_;
   std::atomic<bool> stop_requested_;
@@ -115,7 +115,7 @@ private:
   }
 
 public:
-  VenueFeed(Src &src, R &recoverer, std::array<Queue, N_SHARDS> &queues,
+  VenueFeed(Src &src, R &recoverer, std::array<EventQueue, N_SHARDS> &queues,
             bufpool::BufferPool &bp_ref, SeqLock<sync_ts::SyncParams> &sync)
       : src_(src), recoverer_(recoverer), stop_requested_(false),
         finished_(false), bp_ref_(bp_ref), sync_(sync) {
@@ -132,7 +132,7 @@ public:
     static_assert(std::has_single_bit(N_SHARDS));
     MboEvent stamped = e;
     stamped.rx_tsc = rx_tsc_;
-    Producer &producer = producers_[stamped.instrument & (N_SHARDS - 1)];
+    EventProducer &producer = producers_[stamped.instrument & (N_SHARDS - 1)];
     if (producer.push(stamped)) [[likely]] {
       return;
     }

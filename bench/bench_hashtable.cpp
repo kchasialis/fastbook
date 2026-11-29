@@ -2,10 +2,12 @@
 #include "linear_probing_table.hpp"
 #include "profiling.hpp"
 #include "swiss_table.hpp"
+#include "sys.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstddef>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -69,8 +71,13 @@ struct StdMap {
 };
 
 template <EraseMode M> struct Linear {
-  LinearProbingTable<uint64_t, Val, FibHash<uint64_t>, M> t;
-  explicit Linear(size_t live) : t(std::bit_ceil(live)) {}
+  using Table = LinearProbingTable<uint64_t, Val, FibHash<uint64_t>, M>;
+  PrefaultedArray<std::byte> mem;
+  Table t;
+  explicit Linear(size_t live)
+      : mem(make_prefaulted_array<std::byte>(
+            Table::bytes_needed(std::bit_ceil(live)))),
+        t(mem.get(), std::bit_ceil(live)) {}
   bool insert(uint64_t k) { return t.insert(k, &dummy); }
   Val find(uint64_t k) { return t.find(k); }
   bool erase(uint64_t k) { return t.erase(k); }

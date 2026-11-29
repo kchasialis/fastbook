@@ -1,9 +1,26 @@
+// =============================================================================
+// AUTHORSHIP
+//
+// Most of this file was written by Claude (an AI assistant, through Claude
+// Code), not by the repository owner.
+//
+// Claude replaced the whole file on 2026-10-09 and again on 2026-10-18. An
+// earlier version existed (in git since 2026-04-05); its author is not known
+// from the session transcripts, which start on 2026-10-07. The file has
+// changed since 2026-10-18; not all of those changes can be attributed.
+// On 2026-11-29 Claude added BookHarness and changed the two places that
+// build a book, for the new OrderBook constructor.
+// =============================================================================
+
 #include <gtest/gtest.h>
 
 #include "order_book.hpp"
+#include "sys.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <map>
+#include <memory>
 #include <random>
 #include <vector>
 
@@ -14,6 +31,20 @@ bufpool::BufferPool &pool() {
   return p;
 }
 
+constexpr size_t BOOK_ENTRIES = 4096;
+
+template <class Book> struct BookHarness {
+  MemoryWorker::RequestQueue requests;
+  typename Book::MarkedBooks marked;
+  PrefaultedArray<std::byte> mem;
+  Book book;
+
+  explicit BookHarness(size_t entries)
+      : mem(make_prefaulted_array<std::byte>(
+            Book::LinearProbingHt::bytes_needed(entries))),
+        book(pool(), requests.producer(), mem.get(), entries, marked) {}
+};
+
 constexpr uint32_t NO_BID = 0;
 constexpr uint32_t NO_ASK = UINT32_MAX;
 
@@ -23,7 +54,9 @@ class OrderBookTest : public ::testing::Test {
 protected:
   using Book = OrderBook<4, 16>;
 
-  Book book{pool()};
+  std::unique_ptr<BookHarness<Book>> harness =
+      std::make_unique<BookHarness<Book>>(BOOK_ENTRIES);
+  Book &book = harness->book;
 
   bool add(oid_t oid, uint32_t shares, uint32_t price, Side side) {
     return book.add_order(oid, shares, price, side).has_value();
@@ -117,7 +150,9 @@ TEST_F(OrderBookTest, FullSideRejectsNewLevelsUntilOneFrees) {
 }
 
 TEST(OrderBookModel, RandomOperationsMatchModel) {
-  OrderBook<4, 64> book{pool()};
+  auto harness =
+      std::make_unique<BookHarness<OrderBook<4, 64>>>(BOOK_ENTRIES);
+  auto &book = harness->book;
   std::map<uint32_t, std::vector<oid_t>> bids;
   std::map<uint32_t, std::vector<oid_t>> asks;
   std::map<oid_t, std::pair<Side, uint32_t>> live;

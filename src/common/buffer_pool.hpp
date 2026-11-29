@@ -293,12 +293,12 @@ private:
     void *chunk_aligned =
         mmap(NULL, alloc_size, PROT_READ | PROT_WRITE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0);
-    if (chunk_aligned == MAP_FAILED) [[unlikely]] {
+    if (chunk_aligned == MAP_FAILED) {
       // system huge tables are exhausted, try fallback path.
       alloc_size += CHUNK_SIZE;
       void *chunk_raw = mmap(NULL, alloc_size, PROT_READ | PROT_WRITE,
                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-      if (chunk_raw == MAP_FAILED) [[unlikely]] {
+      if (chunk_raw == MAP_FAILED) {
         return nullptr;
       }
 

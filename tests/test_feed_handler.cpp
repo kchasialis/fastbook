@@ -1,3 +1,13 @@
+// =============================================================================
+// AUTHORSHIP
+//
+// Claude (an AI assistant, through Claude Code) made only mechanical renames
+// in this file: Queue -> EventQueue and Producer -> EventProducer, on
+// 2026-11-15. The file was created on 2026-04-05, before the session
+// transcripts start (2026-10-07), so its original author is not known from
+// them. This file is not built: it is not listed in tests/CMakeLists.txt.
+// =============================================================================
+
 #include <gtest/gtest.h>
 
 #include "feed_handler.hpp"
@@ -51,8 +61,8 @@ static std::vector<std::byte> make_order_delete(uint64_t order_ref) {
 
 class FeedHandlerTest : public ::testing::Test {
 protected:
-  Queue queue;
-  FeedHandler<Queue> handler{queue.producer()};
+  EventQueue queue;
+  FeedHandler<EventQueue> handler{queue.producer()};
 };
 
 TEST_F(FeedHandlerTest, ParseAddOrder) {

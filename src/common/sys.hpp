@@ -47,6 +47,29 @@ inline int check(int rc, std::string_view what,
   return rc;
 }
 
+[[nodiscard]] inline std::optional<void *> alloc_mmap(size_t sz) {
+  bool is_2mb_aligned = (sz & ((std::size_t{1} << 21) - 1)) == 0;
+
+  void *addr = MAP_FAILED;
+  if (is_2mb_aligned) {
+    addr = mmap(nullptr, sz, PROT_READ | PROT_WRITE,
+                MAP_ANONYMOUS | MAP_PRIVATE | MAP_HUGETLB | MAP_HUGE_2MB |
+                    MAP_POPULATE,
+                -1, 0);
+  }
+  if (addr == MAP_FAILED) {
+    // try without huge pages.
+    addr = mmap(nullptr, sz, PROT_READ | PROT_WRITE,
+                MAP_ANONYMOUS | MAP_PRIVATE | MAP_POPULATE, -1, 0);
+  }
+
+  if (addr == MAP_FAILED) {
+    return std::nullopt;
+  }
+
+  return addr;
+}
+
 inline int
 check_neg(int rc, std::string_view what,
           std::source_location loc = std::source_location::current()) {

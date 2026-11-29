@@ -5,9 +5,13 @@
 #include "types.hpp"
 #include <array>
 #include <cassert>
+#include <limits>
 #include <span>
 
 class ITCHParser {
+  static_assert(std::numeric_limits<uint16_t>::max() < MAX_INSTRUMENTS,
+                "every 2-byte stock locate must be a valid instrument index");
+
 private:
   struct AddOrder {
     uint16_t stock_locate;

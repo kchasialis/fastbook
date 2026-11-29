@@ -1,3 +1,15 @@
+// =============================================================================
+// AUTHORSHIP
+//
+// This file was written by Claude (an AI assistant, through Claude Code),
+// not by the repository owner.
+//
+// Claude wrote it on 2026-10-08 and replaced the whole file on 2026-10-18.
+//
+// Checked against the Claude Code session transcripts on 2026-11-29: the
+// current text matches what Claude wrote.
+// =============================================================================
+
 #include <gtest/gtest.h>
 
 #include "two_tier_levels.hpp"

@@ -1,3 +1,16 @@
+// =============================================================================
+// AUTHORSHIP
+//
+// This file was written by Claude (an AI assistant, through Claude Code),
+// not by the repository owner.
+//
+// Claude replaced the whole file on 2026-10-18.
+// An earlier version existed (in git since 2026-09-06); its author is not
+// known from the session transcripts, which start on 2026-10-07.
+// Checked against the Claude Code session transcripts on 2026-11-29: the
+// current text matches what Claude wrote.
+// =============================================================================
+
 #include <gtest/gtest.h>
 
 #include <cstdint>

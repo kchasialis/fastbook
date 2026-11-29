@@ -1,3 +1,14 @@
+// =============================================================================
+// AUTHORSHIP
+//
+// Most of this file was written by Claude (an AI assistant, through Claude
+// Code), not by the repository owner.
+//
+// Claude wrote the whole file on 2026-10-18 and removed some of its tests
+// the same day. The file has changed since; not all of those changes can be
+// attributed.
+// =============================================================================
+
 #include <gtest/gtest.h>
 
 #include "swiss_table.hpp"

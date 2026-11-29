@@ -1,6 +1,8 @@
 #pragma once
 
 #include "linear_probing_table.hpp"
+#include "logger.hpp"
+#include "sys.hpp"
 #include <bit>
 #include <concepts>
 #include <cstdint>

@@ -1,13 +1,10 @@
 #pragma once
 
-#include "logger.hpp"
-#include "sys.hpp"
 #include <bit>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <memory>
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
@@ -27,21 +24,21 @@ template <TrivialKey K, HashNode V, typename Hash = FibHash<K>,
           EraseMode Mode = EraseMode::BackwardShift>
 class LinearProbingTable {
 private:
-  PrefaultedArray<std::pair<K, V>> data_;
+  std::pair<K, V> *data_;
   size_t size_;
-  size_t capacity_;
+  size_t slots_;
   int shift_;
   Hash hash_;
 
   size_t hash(K key) const noexcept { return hash_(key); }
   size_t get_pos(K key) const noexcept { return hash(key) >> shift_; }
 
-  bool is_empty(size_t slot) const noexcept {
+  [[nodiscard]] bool is_empty(size_t slot) const noexcept {
     return data_[slot].second == nullptr;
   }
   void set_empty(size_t slot) noexcept { data_[slot].second = nullptr; }
 
-  bool is_deleted(size_t slot) const noexcept {
+  [[nodiscard]] bool is_deleted(size_t slot) const noexcept {
     return data_[slot].second == reinterpret_cast<V>(1);
   }
   void set_deleted(size_t slot) noexcept {
@@ -50,10 +47,10 @@ private:
 
   size_t find_key(K key) const noexcept {
     size_t pos = get_pos(key);
-    for (size_t i = 0; i < capacity_; i++) {
-      size_t slot = (pos + i) & (capacity_ - 1);
+    for (size_t i = 0; i < slots_; i++) {
+      size_t slot = (pos + i) & (slots_ - 1);
       if (is_empty(slot)) {
-        return capacity_;
+        return slots_;
       }
       if constexpr (Mode == EraseMode::Tombstone) {
         if (is_deleted(slot)) {
@@ -65,17 +62,25 @@ private:
       }
     }
 
-    return capacity_;
+    return slots_;
+  }
+
+  [[nodiscard]] static constexpr size_t entries_to_slots(size_t entries) {
+    return entries * 2;
+  }
+
+  [[nodiscard]] static constexpr size_t
+  slots_to_entries(size_t slots) noexcept {
+    return slots >> 1;
   }
 
 public:
-  LinearProbingTable(size_t capacity)
-      : data_(make_prefaulted_array<std::pair<K, V>>(capacity << 1)), size_(0),
-        capacity_(capacity << 1), shift_(std::numeric_limits<size_t>::digits -
-                                         std::countr_zero(capacity_)) {
-    if (!std::has_single_bit(capacity)) {
-      throw std::runtime_error("Hash table should have a power-of-2 capacity");
-    }
+  LinearProbingTable(void *mem, size_t entries)
+      : data_(static_cast<std::pair<K, V> *>(mem)), size_(0),
+        slots_(entries_to_slots(entries)),
+        shift_(std::numeric_limits<size_t>::digits - std::countr_zero(slots_)) {
+    assert(std::has_single_bit(entries));
+    assert(std::has_single_bit(slots_));
   }
   ~LinearProbingTable() = default;
 
@@ -84,21 +89,30 @@ public:
   LinearProbingTable &operator=(const LinearProbingTable &) = delete;
   LinearProbingTable &operator=(LinearProbingTable &&) = delete;
 
+  [[nodiscard]] static constexpr size_t bytes_needed(size_t entries) noexcept {
+    return entries_to_slots(entries) * sizeof(std::pair<K, V>);
+  }
+
+  [[nodiscard]] size_t size() const noexcept { return size_; }
+
+  [[nodiscard]] size_t capacity() const noexcept {
+    return slots_to_entries(slots_);
+  }
+
   bool insert(K key, V value) noexcept {
     size_t pos = get_pos(key);
-    size_t first_deleted = capacity_;
-    for (size_t i = 0; i < capacity_; i++) {
-      size_t slot = (pos + i) & (capacity_ - 1);
+    size_t first_deleted = slots_;
+    for (size_t i = 0; i < slots_; i++) {
+      size_t slot = (pos + i) & (slots_ - 1);
       if constexpr (Mode == EraseMode::Tombstone) {
         if (is_deleted(slot)) {
-          if (first_deleted == capacity_)
+          if (first_deleted == slots_)
             first_deleted = slot;
           continue;
         }
       }
       if (is_empty(slot)) {
-        size_t insert_slot =
-            (first_deleted != capacity_) ? first_deleted : slot;
+        size_t insert_slot = (first_deleted != slots_) ? first_deleted : slot;
         data_[insert_slot] = {key, value};
         size_++;
         return true;
@@ -107,7 +121,7 @@ public:
         return false;
       }
     }
-    if (first_deleted != capacity_) {
+    if (first_deleted != slots_) {
       data_[first_deleted] = {key, value};
       size_++;
       return true;
@@ -117,7 +131,7 @@ public:
 
   V find(K key) noexcept {
     size_t pos = find_key(key);
-    if (pos == capacity_) {
+    if (pos == slots_) {
       return nullptr;
     }
 
@@ -126,7 +140,7 @@ public:
 
   bool erase(K key) noexcept {
     size_t pos = find_key(key);
-    if (pos == capacity_) {
+    if (pos == slots_) {
       return false;
     }
     --size_;
@@ -137,7 +151,7 @@ public:
     }
 
     set_empty(pos);
-    size_t mask = capacity_ - 1;
+    size_t mask = slots_ - 1;
     size_t empty = pos;
     size_t current = (pos + 1) & mask;
     while (!is_empty(current)) {
@@ -167,27 +181,20 @@ public:
     return true;
   }
 
-  bool rehash(size_t new_capacity) noexcept {
-    try {
-      LinearProbingTable new_table(new_capacity);
+  void rehash(void *mem, size_t new_entries) noexcept {
+    LinearProbingTable new_table(mem, new_entries);
 
-      for (size_t i = 0; i < capacity_; i++) {
-        if (is_empty(i) || is_deleted(i)) {
-          continue;
-        }
-        [[maybe_unused]] bool ok =
-            new_table.insert(this->data_[i].first, this->data_[i].second);
-        assert(ok);
+    for (size_t i = 0; i < slots_; i++) {
+      if (is_empty(i) || is_deleted(i)) {
+        continue;
       }
-
-      std::swap(this->data_, new_table.data_);
-      std::swap(this->capacity_, new_table.capacity_);
-      std::swap(this->shift_, new_table.shift_);
-
-      return true;
-    } catch (const std::bad_alloc &ba) {
-      LOG_ERROR("LinearProbingTable::rehash exception: {}", ba.what());
-      return false;
+      [[maybe_unused]] bool ok =
+          new_table.insert(this->data_[i].first, this->data_[i].second);
+      assert(ok);
     }
+
+    std::swap(this->data_, new_table.data_);
+    std::swap(this->slots_, new_table.slots_);
+    std::swap(this->shift_, new_table.shift_);
   }
 };

@@ -2,10 +2,13 @@
 #include "linear_probing_table.hpp"
 #include "order_book.hpp"
 #include "order_book_old.hpp"
+#include "sys.hpp"
 #include <algorithm>
 #include <benchmark/benchmark.h>
+#include <cstddef>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <type_traits>
@@ -99,6 +102,20 @@ public:
 using TwoTierBook = OrderBook<8, 512>;
 using WindowBook = old::OrderBook;
 
+template <class Book> struct BookHolder {
+  Book book{buffer_pool()};
+};
+
+template <size_t K, size_t ColdCap> struct BookHolder<OrderBook<K, ColdCap>> {
+  using Book = OrderBook<K, ColdCap>;
+  MemoryWorker::RequestQueue requests;
+  typename Book::MarkedBooks marked;
+  PrefaultedArray<std::byte> mem = make_prefaulted_array<std::byte>(
+      Book::LinearProbingHt::bytes_needed(OB_POOL_SIZE));
+  Book book{buffer_pool(), requests.producer(), mem.get(), OB_POOL_SIZE,
+            marked};
+};
+
 template <class Book> static void fill_book(Book &book) {
   if constexpr (std::is_same_v<Book, WindowBook>) {
     book.reset(100, 1, 1024);
@@ -113,7 +130,8 @@ template <class Book>
 static void BM_OrderBook_SteadyState(benchmark::State &state) {
   pin_to_core(0);
 
-  Book book{buffer_pool()};
+  auto holder = std::make_unique<BookHolder<Book>>();
+  Book &book = holder->book;
   fill_book(book);
 
   size_t i = 0;
@@ -133,7 +151,8 @@ template <class Book>
 static void BM_OrderBook_BestPrice(benchmark::State &state) {
   pin_to_core(0);
 
-  Book book{buffer_pool()};
+  auto holder = std::make_unique<BookHolder<Book>>();
+  Book &book = holder->book;
   fill_book(book);
 
   for (auto _ : state) {
