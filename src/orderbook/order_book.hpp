@@ -57,10 +57,11 @@ private:
 
   TwoTierLevels<Side::BID, K, ColdCap> bids_;
   TwoTierLevels<Side::ASK, K, ColdCap> asks_;
-  uint32_t max_orders_{};
+  size_t max_orders_{};
   ObjectPool<Order> orders_op_;
   LinearProbingHt orders_;
   size_t next_trigger_;
+  size_t peak_orders_;
   bufpool::BufferPool &allocator_;
   MemoryWorker::RequestProducer req_prod_;
   MapGrowth growth_;
@@ -269,8 +270,9 @@ public:
             size_t ht_entries, MarkedBooks &marked_books)
       : max_orders_(ht_entries), orders_op_(max_orders_),
         orders_(ht_mem, max_orders_), next_trigger_(threshold(ASK_PCT)),
-        allocator_(allocator), req_prod_(req_prod), ht_slot_(nullptr),
-        marked_books_(marked_books), added_to_marked_(false) {}
+        peak_orders_(0), allocator_(allocator), req_prod_(req_prod),
+        marked_books_(marked_books), added_to_marked_(false),
+        ht_slot_(nullptr) {}
 
   ~OrderBook() {
     for (const auto &[addr, sz] : fallback_maps_) {
@@ -323,6 +325,8 @@ public:
     if (orders_.size() >= next_trigger_) [[unlikely]] {
       handle_map_growth();
     }
+
+    peak_orders_ = std::max(peak_orders_, orders_.size());
 
     return {};
   }
@@ -405,4 +409,6 @@ public:
 
     return true;
   }
+
+  [[nodiscard]] size_t peak_orders() const noexcept { return peak_orders_; }
 };

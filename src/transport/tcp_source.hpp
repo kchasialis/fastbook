@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstring>
 #include <liburing.h>
+#include <new>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <optional>
@@ -61,9 +62,10 @@ private:
   FdWrapper sendfd_;
   struct io_uring ring_;
   PoolType pool_;
-
-  std::atomic<TransportStatus> conn_status_;
   bool recv_armed_{false};
+
+  alignas(std::hardware_destructive_interference_size)
+      std::atomic<TransportStatus> conn_status_;
 
   static constexpr bool is_terminal(TransportStatus s) noexcept {
     return s == TransportStatus::Eof || s == TransportStatus::Error;

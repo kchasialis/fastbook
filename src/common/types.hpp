@@ -19,7 +19,8 @@ enum class EventType : uint8_t {
   EXECUTED,
   REPLACED,
   CANCELLED,
-  DELETED
+  DELETED,
+  INSTRUMENT
 };
 
 struct MboEvent {
@@ -33,6 +34,14 @@ struct MboEvent {
   uint32_t price{};
   uint32_t qty{};
   uint64_t rx_tsc{};
+};
+
+struct InstrumentInfo {
+  static constexpr size_t MAX_SYMBOL_LEN = 24;
+
+  instrument_t instrument{};
+  std::array<char, MAX_SYMBOL_LEN> symbol{};
+  bool is_test{};
 };
 
 enum class Exchange : uint8_t { NASDAQ, CME, CBOE, NYSE, EUREX };

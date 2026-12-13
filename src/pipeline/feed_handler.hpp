@@ -10,14 +10,16 @@
 #include "threading.hpp"
 #include "timing.hpp"
 #include "transport.hpp"
+#include "types.hpp"
 #include "venue_feed.hpp"
 #include <concepts>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <pthread.h>
 #include <sched.h>
-#include <sstream>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -42,6 +44,9 @@ private:
   timing::MonoClock::time_point go_ts_;
   std::thread feed_thread_;
   MemoryWorker mem_worker_;
+  std::array<InstrumentInfo, MAX_INSTRUMENTS> instruments_;
+  const std::unordered_map<std::string, size_t> &symbol_sizes_;
+  std::optional<fs::path> write_sizes_fpath_;
   std::vector<std::unique_ptr<BookBuilder>> book_builders_;
   std::vector<std::thread> bb_threads_;
 
@@ -107,6 +112,9 @@ private:
                i, st.msgs, book_builders_[i]->book_count(),
                book_builders_[i]->invalid_books(), st.dropped_adds,
                st.unknown_oids, st.stamp_ahead);
+      LOG_INFO("builder {}: dropped adds by reason: duplicate_oid={} "
+               "levels_full={} map_full={} pool_full={}",
+               i, st.duplicate_oids, st.levels_full, st.map_full, st.pool_full);
     }
 
     profiling::Histogram tick_to_book;
@@ -130,23 +138,58 @@ private:
     LOG_INFO("memory worker: failed_allocs={}", mem_worker_.failed_allocs());
   }
 
+  void write_peak_orders() {
+    std::string buf;
+    for (const auto &instr_info : instruments_) {
+      if (instr_info.symbol[0] == '\0') {
+        continue;
+      }
+      const auto &bb = book_builders_[instr_info.instrument & (N_SHARDS - 1)];
+      auto peak_orders = bb->peak_orders(instr_info.instrument);
+      if (peak_orders > 0) {
+        buf += std::string(instr_info.symbol.data()) + ' ' +
+               std::to_string(peak_orders) + '\n';
+      }
+    }
+
+    std::ofstream out(*write_sizes_fpath_);
+    out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+    out.close();
+    if (!out) {
+      LOG_ERROR("Failed to write symbol sizes file '{}'",
+                write_sizes_fpath_->string());
+    }
+  }
+
 public:
   template <typename... Args>
     requires std::default_initializable<R>
   FeedHandler(const fs::path &thread_cfg_fpath,
-              SeqLock<sync_ts::SyncParams> &sync, Args &&...args)
-      : FeedHandler(thread_cfg_fpath, R{}, sync, std::forward<Args>(args)...) {}
+              SeqLock<sync_ts::SyncParams> &sync,
+              const std::unordered_map<std::string, size_t> &symbol_sizes,
+              const std::optional<fs::path> &write_sizes_fpath, Args &&...args)
+      : FeedHandler(thread_cfg_fpath, R{}, sync, symbol_sizes,
+                    write_sizes_fpath, std::forward<Args>(args)...) {}
 
   template <typename... Args>
   FeedHandler(const fs::path &thread_cfg_fpath, R recoverer,
-              SeqLock<sync_ts::SyncParams> &sync, Args &&...args)
+              SeqLock<sync_ts::SyncParams> &sync,
+              const std::unordered_map<std::string, size_t> &symbol_sizes,
+              const std::optional<fs::path> &write_sizes_fpath, Args &&...args)
       : src_(std::forward<Args>(args)...), recoverer_(std::move(recoverer)),
-        feed_(src_, recoverer_, queues_, bp_, sync),
+        feed_(src_, recoverer_, queues_, bp_, sync, instruments_),
         thread_cfg_fpath_(thread_cfg_fpath), gate_(N_SHARDS + 1),
         started_(false), start_ok_(false), stopped_(false),
-        mem_worker_(N_SHARDS) {}
+        mem_worker_(N_SHARDS), symbol_sizes_(symbol_sizes),
+        write_sizes_fpath_(write_sizes_fpath) {}
 
   ~FeedHandler() { stop_and_wait(); }
+
+  FeedHandler(const FeedHandler &) = delete;
+  FeedHandler(FeedHandler &&) = delete;
+
+  FeedHandler &operator=(const FeedHandler &) = delete;
+  FeedHandler &operator=(FeedHandler &&) = delete;
 
   void stop_and_wait() {
     if (stopped_) {
@@ -172,6 +215,10 @@ public:
     if (start_ok_) {
       report();
     }
+
+    if (write_sizes_fpath_.has_value() && feed_.day_complete()) {
+      write_peak_orders();
+    }
   }
 
   [[nodiscard]] bool feed_finished() const noexcept { return feed_.finished(); }
@@ -194,7 +241,8 @@ public:
     book_builders_.reserve(N_SHARDS);
     for (size_t i = 0; i < N_SHARDS; i++) {
       book_builders_.emplace_back(std::make_unique<BookBuilder>(
-          queues_[i].consumer(), bp_, mem_worker_.get_queue(i), record_from));
+          queues_[i].consumer(), bp_, mem_worker_.get_queue(i), symbol_sizes_,
+          instruments_, record_from));
     }
 
     start_ok_ = init_and_pin_threads();

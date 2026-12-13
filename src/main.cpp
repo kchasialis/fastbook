@@ -13,12 +13,15 @@
 #include "sync_ts.hpp"
 #include "types.hpp"
 
+#include <algorithm>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <ctime>
 #include <exception>
+#include <fstream>
 #include <getopt.h>
 #include <memory>
 #include <optional>
@@ -27,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <variant>
 
 struct Args {
@@ -44,6 +48,8 @@ struct Args {
   uint16_t port{0};
   const char *rerequest_ip{"127.0.0.1"};
   uint16_t rerequest_port{0};
+  std::optional<fs::path> symbol_sizes_fpath{std::nullopt};
+  std::optional<fs::path> write_sizes_fpath{std::nullopt};
 };
 
 std::string usage(const char *prog) {
@@ -53,7 +59,8 @@ std::string usage(const char *prog) {
      << "  " << prog << " -e <exchange> -c <thread-config> -f <capture-file>\n"
      << "  " << prog
      << " -e <exchange> -c <thread-config> -g <group-or-local-ip> -p <port> "
-        "-P <rerequest-port> [-i <iface-ip>] [-R <rerequest-ip>] [-t <nic> | -x "
+        "-P <rerequest-port> [-i <iface-ip>] [-R <rerequest-ip>] [-t <nic> | "
+        "-x "
         "<nic>] [-w <seconds>]\n"
      << "\n"
      << "  -e, --exchange  nasdaq | cme | cboe | nyse | eurex\n"
@@ -72,6 +79,10 @@ std::string usage(const char *prog) {
      << "  -x, --xdp       receive the feed with AF_XDP on this NIC, queue 0 "
         "(needs root)\n"
      << "  -w, --warmup    seconds before latency is recorded (default 0)\n"
+     << "  -s, --symbol-sizes  file containing the mappings to symbols and "
+        "sizes\n"
+     << "  -S, --write-sizes   write each symbol's peak live orders here at "
+        "the end of the day\n"
      << "  -h, --help      print this message\n";
 
   return ss.str();
@@ -96,12 +107,14 @@ bool parse_args(int argc, char *argv[], Args &args) {
       {"hw-timestamps", required_argument, nullptr, 't'},
       {"xdp", required_argument, nullptr, 'x'},
       {"warmup", required_argument, nullptr, 'w'},
+      {"symbol-sizes", required_argument, nullptr, 's'},
+      {"write-sizes", required_argument, nullptr, 'S'},
       {"help", no_argument, nullptr, 'h'},
       {nullptr, 0, nullptr, 0}};
 
   int opt;
-  while ((opt = getopt_long(argc, argv, ":e:c:f:g:p:i:R:P:t:x:w:h", long_opts,
-                            nullptr)) != -1) {
+  while ((opt = getopt_long(argc, argv, ":e:c:f:g:p:i:R:P:t:x:w:s:S:h",
+                            long_opts, nullptr)) != -1) {
     switch (opt) {
     case 'e':
       args.exchange = str_to_exchange(optarg);
@@ -155,6 +168,12 @@ bool parse_args(int argc, char *argv[], Args &args) {
       args.warmup = std::chrono::seconds{secs};
       break;
     }
+    case 's':
+      args.symbol_sizes_fpath = fs::path(optarg);
+      break;
+    case 'S':
+      args.write_sizes_fpath = fs::path(optarg);
+      break;
     case 'h':
       return false;
     case ':':
@@ -261,6 +280,34 @@ int run_until_done(FH &fh, const sigset_t &sigs, std::chrono::seconds warmup) {
   return 0;
 }
 
+static bool
+init_symbol_map(const fs::path &symbol_sizes_fpath,
+                std::unordered_map<std::string, size_t> &symbol_sizes) {
+  std::ifstream in(symbol_sizes_fpath);
+  if (!in) {
+    LOG_ERROR("Cannot open symbol sizes file '{}'",
+              symbol_sizes_fpath.string());
+    return false;
+  }
+
+  std::string symbol;
+  size_t peak{};
+  while (in >> symbol >> peak) {
+    if (peak > 0) {
+      size_t &entries = symbol_sizes[symbol];
+      entries = std::max(entries, std::bit_ceil(peak * 2 + 1));
+    }
+  }
+
+  if (!in.eof()) {
+    LOG_ERROR("Bad line in symbol sizes file '{}', at symbol '{}'",
+              symbol_sizes_fpath.string(), symbol);
+    return false;
+  }
+
+  return true;
+}
+
 int main(int argc, char *argv[]) {
   Args args;
   if (!parse_args(argc, argv, args)) {
@@ -280,13 +327,20 @@ int main(int argc, char *argv[]) {
   SeqLock<sync_ts::SyncParams> sync;
   std::optional<sync_ts::ClockSync> clock;
 
+  std::unordered_map<std::string, size_t> symbol_sizes;
+  if (args.symbol_sizes_fpath.has_value() &&
+      !init_symbol_map(*args.symbol_sizes_fpath, symbol_sizes)) {
+    return 1;
+  }
+
   auto pipeline = std::make_unique<Pipeline>();
 
   try {
     switch (*args.exchange) {
     case Exchange::NASDAQ: {
       if (args.file != nullptr) {
-        pipeline->emplace<ItchFile>(args.config_fpath, sync, args.file);
+        pipeline->emplace<ItchFile>(args.config_fpath, sync, symbol_sizes,
+                                    args.write_sizes_fpath, args.file);
         break;
       }
 
@@ -300,6 +354,7 @@ int main(int argc, char *argv[]) {
 #ifdef FASTBOOK_AF_XDP
       if (args.xdp_iface != nullptr) {
         pipeline->emplace<NasdaqMoldXDP>(args.config_fpath, recoverer(), sync,
+                                         symbol_sizes, args.write_sizes_fpath,
                                          args.xdp_iface, 0, args.port);
         break;
       }
@@ -308,9 +363,10 @@ int main(int argc, char *argv[]) {
       if (args.hwts_iface != nullptr) {
         clock.emplace("/dev/ptp0", sync);
       }
-      pipeline->emplace<NasdaqMoldUDP>(args.config_fpath, recoverer(), sync,
-                                       args.iface, args.mcast_group, args.port,
-                                       args.hwts_iface);
+      pipeline->emplace<NasdaqMoldUDP>(
+          args.config_fpath, recoverer(), sync, symbol_sizes,
+          args.write_sizes_fpath, args.iface, args.mcast_group, args.port,
+          args.hwts_iface);
       break;
     }
     case Exchange::CME:
@@ -325,10 +381,9 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
-  return std::visit(
-      overloaded{[](std::monostate) { return 1; },
-                 [&sigs, &args](auto &fh) {
-                   return run_until_done(fh, sigs, args.warmup);
-                 }},
-      *pipeline);
+  return std::visit(overloaded{[](std::monostate) { return 1; },
+                               [&sigs, &args](auto &fh) {
+                                 return run_until_done(fh, sigs, args.warmup);
+                               }},
+                    *pipeline);
 }

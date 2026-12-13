@@ -3,10 +3,12 @@
 #include "buf_reader.hpp"
 #include "parser.hpp"
 #include "types.hpp"
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <limits>
 #include <span>
+#include <string_view>
 
 class ITCHParser {
   static_assert(std::numeric_limits<uint16_t>::max() < MAX_INSTRUMENTS,
@@ -81,6 +83,42 @@ private:
     uint32_t price;
   };
 
+  struct StockDirectory {
+    uint16_t stock_locate;
+    uint16_t tracking;
+    uint64_t timestamp;
+    char stock[8];
+    char market_category;
+    char financial_status;
+    uint32_t lot_size;
+    bool lots_only;
+    char issue_classification;
+    char issue_sub_type[2];
+    char authenticity;
+    char short_sale_threshold;
+    char ipo_flag;
+    char luld_price_tier;
+    char etp_flag;
+    uint32_t etp_leverage;
+    char inverse_indicator;
+  };
+
+  enum class EventCode : char {
+    StartOfMessages = 'O',
+    StartOfSystemHours = 'S',
+    StartOfMarketHours = 'Q',
+    EndOfMarketHours = 'M',
+    EndOfSystemHours = 'E',
+    EndOfMessages = 'C',
+  };
+
+  struct SystemEvent {
+    uint16_t stock_locate;
+    uint16_t tracking;
+    uint64_t timestamp;
+    EventCode event_code;
+  };
+
   enum class MsgType : char {
     AddOrder = 'A',
     AddOrderMPID = 'F',
@@ -89,6 +127,8 @@ private:
     OrderCancel = 'X',
     OrderDelete = 'D',
     OrderReplace = 'U',
+    StockDirectory = 'R',
+    SystemEvent = 'S',
     Unknown = '\0',
   };
 
@@ -102,39 +142,49 @@ private:
       OrderCancel order_cancel;
       OrderDelete order_delete;
       OrderReplace order_replace;
+      StockDirectory stock_directory;
+      SystemEvent system_event;
     };
   };
 
   static ItchMessage parse_msg(BufReader &reader) noexcept {
     ItchMessage msg;
-    char msg_type = static_cast<char>(reader.read_num<uint8_t>());
-    switch (msg_type) {
-    case 'A': {
+    char msg_type = reader.read_num<char>();
+    switch (static_cast<MsgType>(msg_type)) {
+    case MsgType::AddOrder: {
       parse_add_order_msg(reader, msg);
       break;
     }
-    case 'F': {
+    case MsgType::AddOrderMPID: {
       parse_add_order_mpid_msg(reader, msg);
       break;
     }
-    case 'E': {
+    case MsgType::OrderExecuted: {
       parse_order_executed_msg(reader, msg);
       break;
     }
-    case 'C': {
+    case MsgType::OrderExecutedPrice: {
       parse_order_executed_price_msg(reader, msg);
       break;
     }
-    case 'X': {
+    case MsgType::OrderCancel: {
       parse_order_cancel_msg(reader, msg);
       break;
     }
-    case 'D': {
+    case MsgType::OrderDelete: {
       parse_order_delete_msg(reader, msg);
       break;
     }
-    case 'U': {
+    case MsgType::OrderReplace: {
       parse_order_replace_msg(reader, msg);
+      break;
+    }
+    case MsgType::StockDirectory: {
+      parse_stock_directory_msg(reader, msg);
+      break;
+    }
+    case MsgType::SystemEvent: {
+      parse_system_event_msg(reader, msg);
       break;
     }
     default: {
@@ -152,7 +202,7 @@ private:
     msg.add_order.tracking_number = reader.read_num<uint16_t>();
     msg.add_order.timestamp = reader.read_timestamp();
     msg.add_order.order_ref_num = reader.read_num<uint64_t>();
-    msg.add_order.side = static_cast<char>(reader.read_num<uint8_t>());
+    msg.add_order.side = reader.read_num<char>();
     msg.add_order.shares = reader.read_num<uint32_t>();
     reader.read_chars(msg.add_order.stock);
     msg.add_order.price = reader.read_num<uint32_t>();
@@ -165,7 +215,7 @@ private:
     msg.add_order_mpid.tracking_number = reader.read_num<uint16_t>();
     msg.add_order_mpid.timestamp = reader.read_timestamp();
     msg.add_order_mpid.order_ref_num = reader.read_num<uint64_t>();
-    msg.add_order_mpid.side = static_cast<char>(reader.read_num<uint8_t>());
+    msg.add_order_mpid.side = reader.read_num<char>();
     msg.add_order_mpid.shares = reader.read_num<uint32_t>();
     reader.read_chars(msg.add_order_mpid.stock);
     msg.add_order_mpid.price = reader.read_num<uint32_t>();
@@ -192,8 +242,7 @@ private:
     msg.order_executed_price.order_ref_num = reader.read_num<uint64_t>();
     msg.order_executed_price.executed_shares = reader.read_num<uint32_t>();
     msg.order_executed_price.match_number = reader.read_num<uint64_t>();
-    msg.order_executed_price.printable =
-        static_cast<char>(reader.read_num<uint8_t>());
+    msg.order_executed_price.printable = reader.read_num<char>();
     msg.order_executed_price.execution_price = reader.read_num<uint32_t>();
   }
 
@@ -228,8 +277,39 @@ private:
     msg.order_replace.price = reader.read_num<uint32_t>();
   }
 
-  static inline MboEvent
-  create_mbo_from_add_order(const ItchMessage &msg) noexcept {
+  static void parse_stock_directory_msg(BufReader &reader,
+                                        ItchMessage &msg) noexcept {
+    msg.type = MsgType::StockDirectory;
+    msg.stock_directory.stock_locate = reader.read_num<uint16_t>();
+    msg.stock_directory.tracking = reader.read_num<uint16_t>();
+    msg.stock_directory.timestamp = reader.read_timestamp();
+    reader.read_chars(msg.stock_directory.stock);
+    msg.stock_directory.market_category = reader.read_num<char>();
+    msg.stock_directory.financial_status = reader.read_num<char>();
+    msg.stock_directory.lot_size = reader.read_num<uint32_t>();
+    msg.stock_directory.lots_only = reader.read_num<char>() == 'Y';
+    msg.stock_directory.issue_classification = reader.read_num<char>();
+    reader.read_chars(msg.stock_directory.issue_sub_type);
+    msg.stock_directory.authenticity = reader.read_num<char>();
+    msg.stock_directory.short_sale_threshold = reader.read_num<char>();
+    msg.stock_directory.ipo_flag = reader.read_num<char>();
+    msg.stock_directory.luld_price_tier = reader.read_num<char>();
+    msg.stock_directory.etp_flag = reader.read_num<char>();
+    msg.stock_directory.etp_leverage = reader.read_num<uint32_t>();
+    msg.stock_directory.inverse_indicator = reader.read_num<char>();
+  }
+
+  static void parse_system_event_msg(BufReader &reader,
+                                     ItchMessage &msg) noexcept {
+    msg.type = MsgType::SystemEvent;
+    msg.system_event.stock_locate = reader.read_num<uint16_t>();
+    msg.system_event.tracking = reader.read_num<uint16_t>();
+    msg.system_event.timestamp = reader.read_timestamp();
+    msg.system_event.event_code =
+        static_cast<EventCode>(reader.read_num<char>());
+  }
+
+  static MboEvent mbo_from_add_order(const ItchMessage &msg) noexcept {
     assert(msg.type == MsgType::AddOrder);
     assert(msg.add_order.side == 'B' || msg.add_order.side == 'S');
 
@@ -243,8 +323,7 @@ private:
                     .qty = msg.add_order.shares};
   }
 
-  static inline MboEvent
-  create_mbo_from_add_order_mpid(const ItchMessage &msg) noexcept {
+  static MboEvent mbo_from_add_order_mpid(const ItchMessage &msg) noexcept {
     assert(msg.type == MsgType::AddOrderMPID);
 
     return MboEvent{.etype = EventType::ADDED,
@@ -258,8 +337,7 @@ private:
                     .qty = msg.add_order_mpid.shares};
   }
 
-  static inline MboEvent
-  create_mbo_from_order_exec(const ItchMessage &msg) noexcept {
+  static MboEvent mbo_from_order_exec(const ItchMessage &msg) noexcept {
     assert(msg.type == MsgType::OrderExecuted);
 
     return MboEvent{.etype = EventType::EXECUTED,
@@ -270,8 +348,7 @@ private:
                     .qty = msg.order_executed.executed_shares};
   }
 
-  static inline MboEvent
-  create_mbo_from_order_exec_price(const ItchMessage &msg) noexcept {
+  static MboEvent mbo_from_order_exec_price(const ItchMessage &msg) noexcept {
     assert(msg.type == MsgType::OrderExecutedPrice);
 
     return MboEvent{.etype = EventType::EXECUTED,
@@ -283,8 +360,7 @@ private:
                     .qty = msg.order_executed_price.executed_shares};
   }
 
-  static inline MboEvent
-  create_mbo_from_order_cancel(const ItchMessage &msg) noexcept {
+  static MboEvent mbo_from_order_cancel(const ItchMessage &msg) noexcept {
     assert(msg.type == MsgType::OrderCancel);
 
     return MboEvent{.etype = EventType::CANCELLED,
@@ -295,8 +371,7 @@ private:
                     .qty = msg.order_cancel.cancelled_shares};
   }
 
-  static inline MboEvent
-  create_mbo_from_order_delete(const ItchMessage &msg) noexcept {
+  static MboEvent mbo_from_order_delete(const ItchMessage &msg) noexcept {
     assert(msg.type == MsgType::OrderDelete);
 
     return MboEvent{
@@ -308,8 +383,7 @@ private:
     };
   }
 
-  static inline MboEvent
-  create_mbo_from_order_replace(const ItchMessage &msg) noexcept {
+  static MboEvent mbo_from_order_replace(const ItchMessage &msg) noexcept {
     assert(msg.type == MsgType::OrderReplace);
 
     return MboEvent{.etype = EventType::REPLACED,
@@ -322,6 +396,28 @@ private:
                     .qty = msg.order_replace.shares};
   }
 
+  static InstrumentInfo
+  instrument_info_from_stock_dir(const ItchMessage &msg) noexcept {
+    assert(msg.type == MsgType::StockDirectory);
+
+    InstrumentInfo i_info;
+    i_info.instrument = msg.stock_directory.stock_locate;
+    std::string_view stock(msg.stock_directory.stock,
+                           sizeof(msg.stock_directory.stock));
+    stock = stock.substr(0, stock.find_last_not_of(' ') + 1);
+    std::ranges::copy(stock, i_info.symbol.begin());
+    i_info.is_test = msg.stock_directory.authenticity == 'T';
+
+    return i_info;
+  }
+
+  static MboEvent mbo_from_stock_dir(const ItchMessage &msg) noexcept {
+    assert(msg.type == MsgType::StockDirectory);
+
+    return MboEvent{.etype = EventType::INSTRUMENT,
+                    .instrument = msg.stock_directory.stock_locate};
+  }
+
 public:
   template <EventSink Sink>
   static void parse(std::span<const std::byte> data, Sink &sink) noexcept {
@@ -330,26 +426,36 @@ public:
     ItchMessage msg = parse_msg(reader);
     switch (msg.type) {
     case MsgType::AddOrder:
-      sink.on_event(create_mbo_from_add_order(msg));
+      sink.on_event(mbo_from_add_order(msg));
       break;
     case MsgType::AddOrderMPID:
-      sink.on_event(create_mbo_from_add_order_mpid(msg));
+      sink.on_event(mbo_from_add_order_mpid(msg));
       break;
     case MsgType::OrderExecuted:
-      sink.on_event(create_mbo_from_order_exec(msg));
+      sink.on_event(mbo_from_order_exec(msg));
       break;
     case MsgType::OrderExecutedPrice:
-      sink.on_event(create_mbo_from_order_exec_price(msg));
+      sink.on_event(mbo_from_order_exec_price(msg));
       break;
     case MsgType::OrderCancel:
-      sink.on_event(create_mbo_from_order_cancel(msg));
+      sink.on_event(mbo_from_order_cancel(msg));
       break;
     case MsgType::OrderDelete:
-      sink.on_event(create_mbo_from_order_delete(msg));
+      sink.on_event(mbo_from_order_delete(msg));
       break;
     case MsgType::OrderReplace:
-      sink.on_event(create_mbo_from_order_replace(msg));
+      sink.on_event(mbo_from_order_replace(msg));
       break;
+    case MsgType::StockDirectory:
+      sink.on_instrument(instrument_info_from_stock_dir(msg));
+      sink.on_event(mbo_from_stock_dir(msg));
+      break;
+    case MsgType::SystemEvent: {
+      if (msg.system_event.event_code == EventCode::EndOfMessages) {
+        sink.on_end_of_day();
+      }
+      break;
+    }
     default:
       break;
     }

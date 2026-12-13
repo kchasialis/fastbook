@@ -39,7 +39,6 @@ public:
     }
   };
 
-  FileSource() : start_(nullptr), length_(0) {}
   explicit FileSource(const char *fpath) : start_(nullptr), length_(0) {
     FdWrapper fd(open(fpath, O_RDONLY));
 

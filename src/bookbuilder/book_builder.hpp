@@ -19,6 +19,10 @@ public:
   struct Stats {
     uint64_t msgs{0};
     uint64_t dropped_adds{0};
+    uint64_t duplicate_oids{0};
+    uint64_t levels_full{0};
+    uint64_t map_full{0};
+    uint64_t pool_full{0};
     uint64_t unknown_oids{0};
     uint64_t stamp_ahead{0};
   };
@@ -39,6 +43,8 @@ private:
   bufpool::BufferPool &bp_ref_;
   MemoryWorker::RequestProducer req_prod_;
   std::vector<std::pair<void *, size_t>> alloced_;
+  const std::array<InstrumentInfo, MAX_INSTRUMENTS> &instruments_;
+  const std::unordered_map<std::string, size_t> &symbol_sizes_;
 
   [[nodiscard]] static size_t book_slot(instrument_t instr) noexcept {
     assert(instr < MAX_INSTRUMENTS);
@@ -49,10 +55,10 @@ private:
     return books_[book_slot(instr)].get();
   }
 
-  Book *get_or_init_book(instrument_t instr) noexcept {
+  Book *get_or_init_book(instrument_t instr,
+                         size_t ht_entries = MAX_ORDERS) noexcept {
     auto book = find_book(instr);
     if (!book) [[unlikely]] {
-      size_t ht_entries = MAX_ORDERS;
       size_t alloc_sz = Book::LinearProbingHt::bytes_needed(ht_entries);
       auto ht_mem_opt = alloc_mmap(alloc_sz);
       assert(ht_mem_opt.has_value());
@@ -75,23 +81,33 @@ private:
       stats_.dropped_adds++;
       switch (exp.error()) {
       case Book::AddOrderError::DuplicateOrderId: {
-        LOG_WARN("add dropped, duplicate oid: instrument={} oid={}",
-                 mbo.instrument, mbo.oid);
+        if (std::has_single_bit(++stats_.duplicate_oids)) {
+          LOG_WARN("add dropped, duplicate oid ({} so far): instrument={} "
+                   "oid={}",
+                   stats_.duplicate_oids, mbo.instrument, mbo.oid);
+        }
         break;
       }
       case Book::AddOrderError::LevelsFull: {
-        LOG_WARN("add dropped, levels full: instrument={} oid={}",
-                 mbo.instrument, mbo.oid);
+        if (std::has_single_bit(++stats_.levels_full)) {
+          LOG_WARN("add dropped, levels full ({} so far): instrument={} oid={}",
+                   stats_.levels_full, mbo.instrument, mbo.oid);
+        }
         break;
       }
       case Book::AddOrderError::MapFull: {
-        LOG_WARN("add dropped, map full: instrument={} oid={}", mbo.instrument,
-                 mbo.oid);
+        if (std::has_single_bit(++stats_.map_full)) {
+          LOG_WARN("add dropped, map full ({} so far): instrument={} oid={}",
+                   stats_.map_full, mbo.instrument, mbo.oid);
+        }
         break;
       }
       case Book::AddOrderError::PoolFull: {
-        LOG_WARN("add dropped, order pool full: instrument={} oid={}",
-                 mbo.instrument, mbo.oid);
+        if (std::has_single_bit(++stats_.pool_full)) {
+          LOG_WARN("add dropped, order pool full ({} so far): instrument={} "
+                   "oid={}",
+                   stats_.pool_full, mbo.instrument, mbo.oid);
+        }
         break;
       }
       default:
@@ -138,11 +154,19 @@ private:
     add_order_handler(mbo);
   }
 
+  void instrument_handler(const MboEvent &mbo) noexcept {
+    const auto &instr_info = instruments_[mbo.instrument];
+    auto it = symbol_sizes_.find(instr_info.symbol.data());
+    (void)(it != symbol_sizes_.end()
+               ? get_or_init_book(mbo.instrument, it->second)
+               : get_or_init_book(mbo.instrument));
+  }
+
   void handle_event(const MboEvent &mbo) noexcept {
     apply_event(mbo);
     unsigned aux;
     const uint64_t now = __rdtscp(&aux);
-    if (mbo.rx_tsc < record_from_) {
+    if (mbo.rx_tsc < record_from_ || mbo.etype == EventType::INSTRUMENT) {
       return;
     }
     if (mbo.rx_tsc > now) [[unlikely]] {
@@ -170,14 +194,16 @@ private:
     case EventType::DELETED:
       delete_order_handler(mbo);
       break;
+    case EventType::INSTRUMENT:
+      instrument_handler(mbo);
+      break;
     default:
       break;
     }
   }
 
   void handle_marked_books() {
-    int i = static_cast<size_t>(marked_books_.size()) - 1;
-    for (; i >= 0; i--) {
+    for (size_t i = marked_books_.size(); i-- > 0;) {
       auto *book = marked_books_[i];
       if (book->idle_rehash()) {
         marked_books_.swap_remove(i);
@@ -187,9 +213,13 @@ private:
 
 public:
   BookBuilder(EventConsumer consumer, bufpool::BufferPool &bp_ref,
-              MemoryWorker::RequestProducer req_prod, uint64_t record_from = 0)
+              MemoryWorker::RequestProducer req_prod,
+              const std::unordered_map<std::string, size_t> &symbol_sizes,
+              const std::array<InstrumentInfo, MAX_INSTRUMENTS> &instruments,
+              uint64_t record_from = 0)
       : consumer_(consumer), stop_(false), record_from_(record_from),
-        book_count_(0), bp_ref_(bp_ref), req_prod_(req_prod) {}
+        book_count_(0), bp_ref_(bp_ref), req_prod_(req_prod),
+        instruments_(instruments), symbol_sizes_(symbol_sizes) {}
 
   BookBuilder(const BookBuilder &) = delete;
   BookBuilder(BookBuilder &&) = delete;
@@ -254,5 +284,13 @@ public:
   [[nodiscard]] size_t invalid_books() const noexcept {
     return static_cast<size_t>(std::ranges::count_if(
         books_, [](const auto &book) { return book && !book->valid(); }));
+  }
+
+  [[nodiscard]] size_t peak_orders(instrument_t instr) const noexcept {
+    auto *book = find_book(instr);
+    if (!book) [[unlikely]] {
+      return 0;
+    }
+    return book->peak_orders();
   }
 };

@@ -39,6 +39,8 @@ private:
   bufpool::BufferPool &bp_ref_;
   profiling::Histogram card_to_feed_;
   SeqLock<sync_ts::SyncParams> &sync_;
+  std::array<InstrumentInfo, MAX_INSTRUMENTS> &instruments_;
+  bool day_complete_{false};
 
   static constexpr uint32_t MAX_RECOVERIES = 3;
 
@@ -101,8 +103,8 @@ private:
 
     const sync_ts::SyncParams params = sync_.read();
     const auto tsc = static_cast<uint64_t>(
-        params.tsc0 + static_cast<int64_t>(
-                          params.a * static_cast<double>(*ts - params.ts0)));
+        params.tsc0 +
+        static_cast<int64_t>(params.a * static_cast<double>(*ts - params.ts0)));
     if (now < record_from_) {
       return tsc;
     }
@@ -116,9 +118,11 @@ private:
 
 public:
   VenueFeed(Src &src, R &recoverer, std::array<EventQueue, N_SHARDS> &queues,
-            bufpool::BufferPool &bp_ref, SeqLock<sync_ts::SyncParams> &sync)
+            bufpool::BufferPool &bp_ref, SeqLock<sync_ts::SyncParams> &sync,
+            std::array<InstrumentInfo, MAX_INSTRUMENTS> &instruments)
       : src_(src), recoverer_(recoverer), stop_requested_(false),
-        finished_(false), bp_ref_(bp_ref), sync_(sync) {
+        finished_(false), bp_ref_(bp_ref), sync_(sync),
+        instruments_(instruments) {
     static_assert(MessageSink<VenueFeed>);
     static_assert(EventSink<VenueFeed>);
 
@@ -148,6 +152,12 @@ public:
   }
 
   void on_message(std::span<const std::byte> b) noexcept { P::parse(b, *this); }
+
+  void on_instrument(const InstrumentInfo &info) noexcept {
+    instruments_[info.instrument] = info;
+  }
+
+  void on_end_of_day() { day_complete_ = true; }
 
   void run(uint32_t core, SchedPolicy sched, StartGate &gate) noexcept {
     std::string tname = "feed_" + std::to_string(core);
@@ -225,4 +235,6 @@ public:
   [[nodiscard]] const profiling::Histogram &card_to_feed() const noexcept {
     return card_to_feed_;
   }
+
+  [[nodiscard]] bool day_complete() const noexcept { return day_complete_; }
 };

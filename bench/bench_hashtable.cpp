@@ -219,6 +219,9 @@ struct TraceBuilder {
     peak = std::max(peak, live.size());
   }
 
+  void on_instrument(const InstrumentInfo &) {}
+  void on_end_of_day() {}
+
   void on_event(const MboEvent &e) {
     switch (e.etype) {
     case EventType::ADDED:
